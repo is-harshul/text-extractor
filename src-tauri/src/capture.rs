@@ -6,9 +6,17 @@ pub struct Capture {
     pub image: DynamicImage,
     pub width: u32,
     pub height: u32,
+    /// Bounds of the captured monitor in xcap's screen coordinates
+    /// (logical points on macOS, physical pixels elsewhere). Used to place the
+    /// overlay on exactly the display that was captured.
+    pub monitor_bounds: (i32, i32, u32, u32),
 }
 
-/// Capture the monitor containing the point `(x, y)` (physical pixels).
+/// Capture the monitor containing the point `(x, y)`.
+///
+/// The point must be in xcap's screen coordinate space: logical points with a
+/// top-left origin on macOS (CoreGraphics global display space), physical
+/// pixels on Windows/Linux.
 ///
 /// On multi-monitor setups we capture the display under the cursor so the
 /// overlay appears where the user is actually looking. Falls back to the
@@ -53,10 +61,18 @@ fn capture_monitor(monitor: &Monitor) -> Result<Capture, String> {
     let width = buffer.width();
     let height = buffer.height();
 
+    let monitor_bounds = (
+        monitor.x().map_err(|e| format!("monitor x: {e}"))?,
+        monitor.y().map_err(|e| format!("monitor y: {e}"))?,
+        monitor.width().map_err(|e| format!("monitor width: {e}"))?,
+        monitor.height().map_err(|e| format!("monitor height: {e}"))?,
+    );
+
     Ok(Capture {
         image: DynamicImage::ImageRgba8(buffer),
         width,
         height,
+        monitor_bounds,
     })
 }
 

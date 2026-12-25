@@ -20,14 +20,32 @@ fn build_vision_ocr() {
         .stdout;
     let sdk_path = std::str::from_utf8(&sdk_path).unwrap().trim().to_string();
 
-    // Swift stdlib/compat libs live here
-    let swift_lib_dir = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx";
+    // Compile for the architecture cargo is building (universal builds run
+    // this once per arch), not always arm64.
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+        "aarch64" => "arm64",
+        other => other,
+    }
+    .to_string();
+    let swift_target = format!("{arch}-apple-macos11.0");
+
+    // Swift stdlib/compat libs live in the active developer directory's toolchain.
+    let developer_dir = Command::new("xcode-select")
+        .arg("-p")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/Applications/Xcode.app/Contents/Developer".to_string());
+    let swift_lib_dir =
+        format!("{developer_dir}/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/macosx");
 
     let status = Command::new("swiftc")
         .args([
             "-parse-as-library",
             "-module-name", "VisionOCR",
-            "-target", "arm64-apple-macos11.0",
+            "-target", &swift_target,
             "-sdk", &sdk_path,
             "-framework", "Vision",
             "-framework", "CoreImage",

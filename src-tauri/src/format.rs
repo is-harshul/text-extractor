@@ -15,7 +15,13 @@ fn parse_numbered(line: &str) -> Option<String> {
         return None;
     }
     if bytes[i] == b'.' || bytes[i] == b')' {
-        let rest = line[i + 1..].trim_start();
+        // Require whitespace after the marker so "3.14 is pi" or "1)2" aren't
+        // treated as list items.
+        let after = &line[i + 1..];
+        if !after.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let rest = after.trim_start();
         if !rest.is_empty() {
             return Some(rest.to_string());
         }

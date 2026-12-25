@@ -56,7 +56,11 @@ fn configure_overlay_spaces(overlay: &tauri::WebviewWindow) {
 
 /// Hide the overlay window cleanly, exiting macOS simple-fullscreen first.
 #[tauri::command]
-fn close_overlay(app: AppHandle) -> Result<(), String> {
+fn close_overlay(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    // Drop the screenshot; it's only needed while the overlay is up.
+    if let Ok(mut slot) = state.capture.lock() {
+        *slot = None;
+    }
     if let Some(overlay) = app.get_webview_window("overlay") {
         #[cfg(target_os = "macos")]
         let _ = overlay.set_simple_fullscreen(false);
@@ -88,19 +92,13 @@ async fn process_selection(
 ) -> Result<String, String> {
     // Pull the capture out of state on the main thread, then hand it
     // to a blocking task for OCR (CPU-heavy).
+    // Take the capture out of state so the full-resolution screenshot is
+    // freed once we've cropped it.
     let cropped = {
         let state: State<AppState> = app.state();
-        let cap = state.capture.lock().map_err(|e| e.to_string())?;
-        let cap = cap.as_ref().ok_or("no active capture")?;
-        let c = capture::crop(cap, x, y, w, h);
-        // Debug: write full capture + cropped region to /tmp for inspection.
-        let _ = cap.image.save("/tmp/text-extractor-capture.png");
-        let _ = c.save("/tmp/text-extractor-crop.png");
-        log::warn!(
-            "selection: x={x} y={y} w={w} h={h} | capture: {}x{}",
-            cap.width, cap.height
-        );
-        c
+        let cap = state.capture.lock().map_err(|e| e.to_string())?.take();
+        let cap = cap.ok_or("no active capture")?;
+        capture::crop(&cap, x, y, w, h)
     };
 
     // Hide the overlay BEFORE OCR finishes so the notification (and any
@@ -177,17 +175,130 @@ fn has_screen_recording_permission() -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventCreate(source: *const std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn CGEventGetLocation(event: *const std::ffi::c_void) -> CGPoint;
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayBounds(display: u32) -> CGRect;
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRelease(cf: *const std::ffi::c_void);
+}
+
+/// Current cursor position in the coordinate space xcap's `Monitor::from_point`
+/// expects.
+///
+/// On macOS we can't use `AppHandle::cursor_position()`: tao converts the
+/// cursor to "physical" pixels using the *primary* display's scale factor, so
+/// with a Retina laptop as primary a cursor on an external display comes back
+/// at roughly 2× its real coordinates, matches no display, and we'd fall back
+/// to the laptop screen every time. CoreGraphics gives us global logical points
+/// (top-left origin), which is exactly what xcap uses.
+fn cursor_point(app: &AppHandle) -> Option<(i32, i32)> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        // SAFETY: CGEventCreate(NULL) returns a new event (or NULL) that we own
+        // and release; reading its location has no other side effects.
+        unsafe {
+            let event = CGEventCreate(std::ptr::null());
+            if event.is_null() {
+                return None;
+            }
+            let p = CGEventGetLocation(event);
+            CFRelease(event);
+            Some((p.x.floor() as i32, p.y.floor() as i32))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        app.cursor_position()
+            .ok()
+            .map(|p| (p.x as i32, p.y as i32))
+    }
+}
+
+/// Move the overlay to cover the display with the given bounds (CoreGraphics
+/// global logical points, top-left origin).
+///
+/// This must run on the main thread and goes straight to `NSWindow` because
+/// Tauri's `set_position`/`set_size` (a) convert coordinates using the scale
+/// factor of the display the window is *currently* on, which is wrong when
+/// moving between displays with different scale factors, and (b) apply the
+/// frame asynchronously, so a following `set_simple_fullscreen` would size the
+/// overlay to its old display.
+#[cfg(target_os = "macos")]
+fn place_overlay_on_display(overlay: &tauri::WebviewWindow, bounds: (i32, i32, u32, u32)) {
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::NSWindow;
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    let Ok(ptr) = overlay.ns_window() else { return };
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: see `configure_overlay_spaces`; called on the main thread.
+    let ns_window: &NSWindow = unsafe { &*(ptr as *const AnyObject as *const NSWindow) };
+
+    // Cocoa's global space has its origin at the bottom-left of the main
+    // display with y pointing up; CoreGraphics' is top-left with y down.
+    let main_height = unsafe { CGDisplayBounds(CGMainDisplayID()) }.size.height;
+    let (x, y, w, h) = (
+        bounds.0 as f64,
+        bounds.1 as f64,
+        bounds.2 as f64,
+        bounds.3 as f64,
+    );
+    let frame = NSRect::new(NSPoint::new(x, main_height - (y + h)), NSSize::new(w, h));
+    ns_window.setFrame_display(frame, true);
+}
+
 /// Trigger a screen capture and reveal the overlay window.
 /// Called from both the global hotkey handler and the tray menu.
 fn trigger_capture(app: &AppHandle) {
     let app = app.clone();
 
+    // Ignore re-triggers while the overlay is already up: capturing now would
+    // screenshot our own dimmed overlay and OCR that instead of the desktop.
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        if overlay.is_visible().unwrap_or(false) {
+            let _ = overlay.set_focus();
+            return;
+        }
+    }
+
     // Grab the cursor position now so we capture the monitor the user is
     // actually looking at. `None` -> fall back to the primary monitor.
-    let cursor = app
-        .cursor_position()
-        .ok()
-        .map(|p| (p.x as i32, p.y as i32));
+    let cursor = cursor_point(&app);
 
     tauri::async_runtime::spawn(async move {
         // xcap is blocking — run it on a blocking thread
@@ -215,6 +326,9 @@ fn trigger_capture(app: &AppHandle) {
             }
         };
 
+        // Place the overlay on the same monitor we just captured.
+        let monitor_bounds = cap.monitor_bounds;
+
         // Stash the capture in state
         if let Some(state) = app.try_state::<AppState>() {
             if let Ok(mut slot) = state.capture.lock() {
@@ -222,38 +336,43 @@ fn trigger_capture(app: &AppHandle) {
             }
         }
 
-        // Reveal the overlay sized to the primary monitor.
+        // Reveal the overlay sized to the captured monitor.
         // We avoid `fullscreen: true` because on macOS that triggers native
         // fullscreen (which animates into a new Space). Sizing to monitor
         // bounds + simple_fullscreen keeps the overlay in the current Space.
-        if let Some(overlay) = app.get_webview_window("overlay") {
-            // Position on the monitor under the cursor (same one we captured),
-            // falling back to primary if the cursor position was unavailable.
-            let target_monitor = match cursor {
-                Some((x, y)) => overlay
-                    .monitor_from_point(x as f64, y as f64)
-                    .ok()
-                    .flatten()
-                    .or_else(|| overlay.primary_monitor().ok().flatten()),
-                None => overlay.primary_monitor().ok().flatten(),
-            };
-            if let Some(monitor) = target_monitor {
-                let pos = monitor.position();
-                let size = monitor.size();
-                let _ = overlay.set_position(tauri::PhysicalPosition::new(pos.x, pos.y));
-                let _ = overlay.set_size(tauri::PhysicalSize::new(size.width, size.height));
+        //
+        // Run on the main thread so every window call below applies
+        // synchronously and in order (Tauri executes window calls inline when
+        // already on the main thread).
+        let main_app = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let app = main_app;
+            let Some(overlay) = app.get_webview_window("overlay") else { return };
+
+            #[cfg(target_os = "macos")]
+            {
+                // Allow the overlay onto a fullscreen app's Space BEFORE
+                // showing, otherwise showing it would switch Spaces to the
+                // overlay's home.
+                configure_overlay_spaces(&overlay);
+                // Simple fullscreen hides the dock/menu bar and resizes the
+                // window to whatever screen it's currently on, so set our own
+                // frame afterwards to pin it to the captured display.
+                let _ = overlay.set_simple_fullscreen(true);
+                place_overlay_on_display(&overlay, monitor_bounds);
             }
-            // Allow the overlay onto a fullscreen app's Space BEFORE showing,
-            // otherwise showing it would switch Spaces to the overlay's home.
-            #[cfg(target_os = "macos")]
-            configure_overlay_spaces(&overlay);
-            #[cfg(target_os = "macos")]
-            let _ = overlay.set_simple_fullscreen(true);
+            #[cfg(not(target_os = "macos"))]
+            {
+                let (x, y, w, h) = monitor_bounds;
+                let _ = overlay.set_size(tauri::PhysicalSize::new(w, h));
+                let _ = overlay.set_position(tauri::PhysicalPosition::new(x, y));
+            }
+
             let _ = overlay.show();
             let _ = overlay.set_focus();
             // Tell the frontend the capture is ready so it can fetch dimensions
             let _ = app.emit("capture-ready", ());
-        }
+        });
     });
 }
 
@@ -306,7 +425,22 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
-            let autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
+            // --- Autostart: enable by default on first run only -----------------
+            // A marker file records that we've applied the default, so a user
+            // who turns "Launch at Login" off doesn't get it silently re-enabled
+            // the next time they open the app.
+            let autostart = app.autolaunch();
+            if let Ok(config_dir) = app.path().app_config_dir() {
+                let marker = config_dir.join(".autostart-initialized");
+                if !marker.exists() {
+                    if !autostart.is_enabled().unwrap_or(false) {
+                        let _ = autostart.enable();
+                    }
+                    let _ = std::fs::create_dir_all(&config_dir);
+                    let _ = std::fs::write(&marker, b"");
+                }
+            }
+            let autostart_enabled = autostart.is_enabled().unwrap_or(false);
             let autostart_label = if autostart_enabled {
                 "✓ Launch at Login"
             } else {
@@ -359,7 +493,7 @@ pub fn run() {
                 .tooltip("Text Extractor")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
+                .on_menu_event(move |app, event| match event.id.as_ref() {
                     "capture" => trigger_capture(app),
                     "screen_perm" => {
                         if !has_screen_recording_permission() {
@@ -376,6 +510,12 @@ pub fn run() {
                         } else {
                             let _ = al.enable();
                         }
+                        let now_enabled = al.is_enabled().unwrap_or(!enabled);
+                        let _ = autostart_item.set_text(if now_enabled {
+                            "✓ Launch at Login"
+                        } else {
+                            "  Launch at Login"
+                        });
                     }
                     "quit" => app.exit(0),
                     _ => {}
@@ -392,12 +532,6 @@ pub fn run() {
                     }
                 })
                 .build(app)?;
-
-            // --- Autostart: enable by default on first run -----------------------
-            let autostart = app.autolaunch();
-            if !autostart.is_enabled().unwrap_or(false) {
-                let _ = autostart.enable();
-            }
 
             // --- Make sure overlay starts hidden ---------------------------------
             if let Some(overlay) = app.get_webview_window("overlay") {
@@ -416,10 +550,13 @@ pub fn run() {
         // Prevent the app from quitting when all windows are closed —
         // this is a tray-resident utility.
         .run(|_app, event| {
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
-                // Allow explicit quits (from the tray menu calling app.exit)
-                // but ignore window-close-driven exits.
-                let _ = api;
+            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+                // Allow explicit quits (from the tray menu calling app.exit,
+                // which carries an exit code) but ignore window-close-driven
+                // exits (no code).
+                if code.is_none() {
+                    api.prevent_exit();
+                }
             }
         });
 }

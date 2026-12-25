@@ -19,22 +19,19 @@ public func visionOcrFromPngBytes(
         return 0
     }
 
-    var lines: [String] = []
-    let semaphore = DispatchSemaphore(value: 0)
-
-    let request = VNRecognizeTextRequest { req, _ in
-        defer { semaphore.signal() }
-        guard let obs = req.results as? [VNRecognizedTextObservation] else { return }
-        lines = obs.compactMap { $0.topCandidates(1).first?.string }
-    }
+    // `perform` is synchronous, so read the results straight off the request
+    // afterwards. (Waiting on a semaphore signalled from the completion
+    // handler would hang forever if `perform` throws without calling it.)
+    let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.usesLanguageCorrection = true
-    // recognizes emoji in rendered glyphs
     request.recognitionLanguages = ["en-US"]
 
     let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
     try? handler.perform([request])
-    semaphore.wait()
+
+    let observations = (request.results as? [VNRecognizedTextObservation]) ?? []
+    let lines = observations.compactMap { $0.topCandidates(1).first?.string }
 
     let joined = lines.joined(separator: "\n")
     // strdup allocates — Rust must call vision_ocr_free on the pointer

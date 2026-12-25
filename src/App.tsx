@@ -8,8 +8,8 @@ type Status = "idle" | "ready" | "selecting" | "processing";
 export default function App() {
   const [rect, setRect] = useState<Rect | null>(null);
   const [status, setStatus] = useState<Status>("idle");
-  const [scaleX, setScaleX] = useState(1);
-  const [scaleY, setScaleY] = useState(1);
+  // Physical pixel size of the active capture.
+  const captureSizeRef = useRef<{ w: number; h: number } | null>(null);
   const startRef = useRef<{ x: number; y: number } | null>(null);
   const [copyFormat, setCopyFormat] = useState<"plain" | "markdown" | "html">(
     () => (localStorage.getItem("copy-format") as "plain" | "markdown" | "html") || "plain"
@@ -26,9 +26,11 @@ export default function App() {
   useEffect(() => {
     const unlistenPromise = listen("capture-ready", async () => {
       try {
+        // Don't derive the scale from window.innerWidth here: the overlay was
+        // just moved/resized onto the captured monitor and the webview may not
+        // have reported its new size yet. Compute it at selection time instead.
         const [w, h] = await invoke<[number, number]>("get_capture_dimensions");
-        setScaleX(w / window.innerWidth);
-        setScaleY(h / window.innerHeight);
+        captureSizeRef.current = { w, h };
         setRect(null);
         setStatus("ready");
       } catch (e) {
@@ -78,6 +80,14 @@ export default function App() {
       return;
     }
 
+    const cap = captureSizeRef.current;
+    if (!cap) {
+      closeOverlay();
+      return;
+    }
+    const scaleX = cap.w / window.innerWidth;
+    const scaleY = cap.h / window.innerHeight;
+
     setStatus("processing");
     try {
       await invoke("process_selection", {
@@ -89,6 +99,8 @@ export default function App() {
       });
     } catch (e) {
       console.error("OCR failed:", e);
+      // Errors before Rust hides the overlay would otherwise leave it stuck up.
+      await invoke("close_overlay").catch(() => {});
     } finally {
       // Rust hides the window itself once OCR completes, but reset state regardless
       setRect(null);
