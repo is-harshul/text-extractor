@@ -1,8 +1,10 @@
 # Text Extractor
 
-A cross-platform Tauri desktop utility that extracts text from any region of your screen — including text inside images, videos, and other non-copyable interfaces — using local Tesseract OCR.
+A cross-platform Tauri desktop utility that extracts text from any region of your screen — including text inside images, videos, and other non-copyable interfaces — using on-device OCR (Apple Vision on macOS, Tesseract on Windows/Linux).
 
 Press the global hotkey, drag a rectangle, and the recognised text lands on your clipboard.
+
+**Website:** [harshulkansal.in/apps/text-extractor](https://harshulkansal.in/apps/text-extractor)
 
 > Status: Tauri 2.x · macOS / Linux / Windows · 100% local OCR (no cloud calls)
 
@@ -12,8 +14,19 @@ https://github.com/user-attachments/assets/8a52013b-8141-4103-b866-d448baca3db9
 
 ---
 
+## Features
+
+- **Copy the uncopyable** — text in videos, images, screenshots, PDFs and apps that block selection. The screen is captured the moment you press the hotkey, so you select from a still frame.
+- **Plain text, Markdown or HTML** — pick a format in the overlay's pill. Markdown/HTML turn headings and bullet/numbered lines into real headings and lists; HTML is copied as rich text with a plain-text fallback. Your choice is remembered.
+- **Multiple displays** — the overlay opens on the display under your pointer (mixed Retina + non-Retina setups included), and on top of native full-screen apps.
+- **Menu bar app** — no window, no Dock icon. Left-click the tray icon to capture; right-click for Screen Recording status, Launch at Login and Quit.
+- **Private** — OCR runs on-device. No account, no telemetry, no network calls; the screenshot is discarded once the text is copied.
+
+---
+
 ## Table of contents
 
+- [Features](#features)
 - [How it works](#how-it-works)
 - [Quick start (users) | Download](#quick-start-users)
 - [Quick start (developers)](#quick-start-developers)
@@ -30,8 +43,8 @@ https://github.com/user-attachments/assets/8a52013b-8141-4103-b866-d448baca3db9
 1. App runs in the system tray (no main window).
 2. Global hotkey `Ctrl+Shift+T` (Windows/Linux) / `Cmd+Shift+T` (macOS) triggers a screen capture.
 3. A transparent fullscreen overlay opens for selection.
-4. The selected region is cropped, preprocessed (upscaled + grayscaled), and run through Tesseract.
-5. Result is written to the clipboard with a notification toast.
+4. The selected region is cropped and run through OCR: Apple's Vision framework on macOS (accurate mode + language correction), Tesseract on Windows/Linux (after upscaling + grayscaling).
+5. Result is written to the clipboard (plain text, Markdown or HTML) with a notification toast.
 
 ---
 
@@ -59,14 +72,14 @@ Latest installers: [**Releases page**](https://github.com/is-harshul/text-extrac
 
 ### macOS
 
-1. Download `Text Extractor_<version>_universal.dmg` (or the arch-specific build) from your distributor.
+1. Download the DMG for your Mac from the table above: `aarch64` for Apple silicon, `x64` for Intel. Requires macOS 11 Big Sur or newer.
 2. Open the DMG, drag **Text Extractor** to Applications.
 3. **First launch:** right-click the app → **Open** → **Open**. (The app is unsigned; this bypasses Gatekeeper one time.)
    Alternative one-liner:
    ```bash
    xattr -dr com.apple.quarantine "/Applications/Text Extractor.app"
    ```
-4. Grant **Screen Recording** permission when macOS asks (System Settings → Privacy & Security → Screen Recording). Without this, captures are black.
+4. Grant **Screen Recording** permission when macOS asks (System Settings → Privacy & Security → Screen Recording), then reopen the app. Without this, captures are black.
 5. Press **`Cmd+Shift+T`** anywhere → drag a rectangle → text is on your clipboard.
 
 ### Linux
@@ -90,13 +103,16 @@ Latest installers: [**Releases page**](https://github.com/is-harshul/text-extrac
 - [Node.js](https://nodejs.org/) (18+)
 - Platform-specific Tauri prerequisites: <https://v2.tauri.app/start/prerequisites/>
 
-### Tesseract (system dependency)
+### macOS: Xcode
 
-The Rust `tesseract` crate links to libtesseract.
+On macOS, OCR uses Apple's Vision framework through a small Swift file ([src-tauri/src-swift/vision_ocr.swift](src-tauri/src-swift/vision_ocr.swift)) that [build.rs](src-tauri/build.rs) compiles with `swiftc` for the target architecture. Install Xcode (or the Command Line Tools). Tesseract is **not** needed on macOS.
+
+### Windows/Linux: Tesseract (system dependency)
+
+The Rust `tesseract` crate links to libtesseract (a non-macOS dependency only).
 
 | Platform | Install |
 | --- | --- |
-| **macOS** | `brew install tesseract leptonica` |
 | **Debian/Ubuntu** | `sudo apt install libtesseract-dev libleptonica-dev clang` |
 | **Fedora** | `sudo dnf install tesseract-devel leptonica-devel clang` |
 | **Arch** | `sudo pacman -S tesseract leptonica clang` |
@@ -203,20 +219,21 @@ Requires: `gh auth login` once.
 
 [.github/workflows/release.yml](.github/workflows/release.yml) builds **macOS arm64 + macOS Intel + Linux (.deb/.AppImage) + Windows (.msi/.exe)** in parallel, then publishes a single GitHub Release with all artifacts attached.
 
-Trigger by pushing a tag:
+Release with one command (clean tree on `main` required):
 
 ```bash
-# bump version in package.json + src-tauri/tauri.conf.json + src-tauri/Cargo.toml first
-git commit -am "release v0.2.3"
-git tag v0.2.3
-git push origin main v0.2.3
+npm run deploy -- patch   # or minor / major
 ```
+
+[scripts/deploy.js](scripts/deploy.js) bumps the version in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json` and this README, commits, tags `vX.Y.Z` and pushes `main` + the tag — which triggers the workflow.
+
+Both macOS jobs run on the `macos-15` (Apple silicon) runner; the Intel build is cross-compiled there. (GitHub retired the `macos-13`/`macos-14` images.)
 
 Or manually from the **Actions** tab → **Release** → **Run workflow** → enter tag.
 
 Friends download from `https://github.com/is-harshul/text-extractor/releases/latest`.
 
-> First run takes ~15–25 min (cold Rust + Tesseract build on 4 OSes). Subsequent runs cache and finish in ~5–10 min.
+> First run takes ~15–25 min (cold Rust builds on 4 OSes, plus Tesseract on Windows/Linux). Subsequent runs cache and finish in ~5–10 min.
 >
 > Windows job uses `vcpkg` for Tesseract. If the build fails on Windows, the most common fix is regenerating `vcpkg` cache — see [tauri-apps/tauri#windows-tesseract](https://v2.tauri.app/distribute/windows-installer/) docs.
 
@@ -259,14 +276,18 @@ text-extractor/
 │   ├── src/
 │   │   ├── main.rs            # Desktop entry point
 │   │   ├── lib.rs             # Tauri setup, tray, hotkey, commands
-│   │   ├── capture.rs         # xcap-based screen capture
-│   │   └── ocr.rs             # Tesseract wrapper + preprocessing
+│   │   ├── capture.rs         # xcap-based capture of the monitor under the cursor
+│   │   ├── ocr.rs             # OCR: Vision (macOS) / Tesseract (Windows, Linux)
+│   │   └── format.rs          # Plain → Markdown / HTML conversion
+│   ├── src-swift/
+│   │   └── vision_ocr.swift   # Apple Vision OCR, called from Rust via FFI
 │   ├── capabilities/
 │   │   └── default.json       # Tauri 2 permissions
 │   ├── Cargo.toml
 │   └── tauri.conf.json
 ├── scripts/
-│   └── build-installer.sh     # Distributable-installer builder
+│   ├── build-installer.sh     # Distributable-installer builder
+│   └── deploy.js              # Version bump + tag + push (triggers CI release)
 ├── index.html
 ├── package.json
 ├── tsconfig.json
@@ -280,14 +301,14 @@ text-extractor/
 - **Capture is taken before the overlay shows** so the user selects against a frozen, pre-captured image. Capturing *after* selection causes flicker and includes the overlay in the screenshot.
 - **OCR runs on a blocking task** (`tokio::task::spawn_blocking`) so it doesn't stall the Tauri event loop.
 - **The overlay window is hidden, not closed**, between captures. Recreating windows is slow on macOS and would add noticeable latency.
-- **Scale factors are computed in the renderer** (`physicalWidth / window.innerWidth`) to handle HiDPI/Retina displays. On mixed-DPI multi-monitor setups this can drift — v2 fix is to capture the cursor's monitor specifically.
+- **Scale factors are computed in the renderer** (`physicalWidth / window.innerWidth`, at selection time) to handle HiDPI/Retina displays.
+- **Multi-monitor: the monitor under the cursor is captured, and the overlay is placed on exactly that monitor.** On macOS the cursor is read via CoreGraphics in global logical points (tao's `cursor_position()` scales by the *primary* display's factor, which matched no monitor on Retina-laptop + external setups), and the overlay frame is set directly on the `NSWindow` on the main thread, after simple fullscreen, so mixed-DPI setups line up.
 
 ---
 
 ## Roadmap
 
-- Multi-monitor support (capture the monitor under the cursor)
-- Language picker (Tesseract supports 100+ languages)
+- Language picker (OCR is English-only today; Vision and Tesseract both support many more)
 - Selection refinement before commit (drag handles to adjust the rectangle)
 - Optional cloud OCR (Google Vision) for higher accuracy
 - Capture history (last N extractions, accessible from tray)
